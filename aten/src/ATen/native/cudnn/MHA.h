@@ -14,7 +14,8 @@ Tensor make_cudnn_sdpa_metadata(
     int64_t batch,
     int64_t sq,
     int64_t sk,
-    const std::array<int64_t, 5>& batch_strides);
+    const std::array<int64_t, 5>& batch_strides,
+    int64_t folded_heads = 0);
 
 // Check the pointer and stride alignment cuDNN requires for varlen tensors.
 bool has_aligned_varlen_layout(const Tensor& tensor);

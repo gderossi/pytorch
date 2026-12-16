@@ -37,22 +37,27 @@ def _child_env(**overrides):
     return env
 
 
+MIN_CUDNN_BUCKETING_VERSION = 92600
+
 RAGGED_TESTS_SUPPORTED = (
     PLATFORM_SUPPORTS_CUDNN_ATTENTION
     and IS_SM90
-    and torch.backends.cudnn.version() >= 92500
+    and torch.backends.cudnn.version() >= MIN_CUDNN_BUCKETING_VERSION
 )
 RAGGED_TESTS_SKIP_REASON = (
-    "cuDNN SDPA ragged plan coverage requires SM90 and cuDNN 9.25+"
+    "cuDNN SDPA ragged plan coverage requires SM90 and cuDNN 9.26+"
 )
 
 
-def cudnn_sdpa_subprocess(fn=None, *, avoid_recompile="1", cache_debug=False):
+def cudnn_sdpa_subprocess(
+    fn=None, *, avoid_recompile="1", cache_debug=False, fold_mixed=None
+):
     if fn is None:
         return functools.partial(
             cudnn_sdpa_subprocess,
             avoid_recompile=avoid_recompile,
             cache_debug=cache_debug,
+            fold_mixed=fold_mixed,
         )
 
     @functools.wraps(fn)
@@ -66,6 +71,8 @@ def cudnn_sdpa_subprocess(fn=None, *, avoid_recompile="1", cache_debug=False):
             env.pop("TORCH_CUDNN_SDPA_AVOID_RECOMPILE", None)
         else:
             env["TORCH_CUDNN_SDPA_AVOID_RECOMPILE"] = avoid_recompile
+        if fold_mixed is not None:
+            env["TORCH_CUDNN_SDPA_FOLD_MIXED"] = fold_mixed
         if cache_debug:
             env["TORCH_CUDNN_SDPA_CACHE_DEBUG"] = "1"
         result = subprocess.run(
@@ -109,8 +116,8 @@ class TestCudnnSDPA(TestCase):
         major, _ = torch.cuda.get_device_capability(device)
         cudnn_version = torch.backends.cudnn.version()
         dense_backward = training and major in (8, 12)
-        if cudnn_version < 91801:
-            self.skipTest("packed cuDNN SDPA coverage requires cuDNN 9.18.1+")
+        if cudnn_version < MIN_CUDNN_BUCKETING_VERSION:
+            self.skipTest("packed cuDNN SDPA coverage requires cuDNN 9.26+")
         if training and not dense_backward and not RAGGED_TESTS_SUPPORTED:
             self.skipTest(RAGGED_TESTS_SKIP_REASON)
         if sq == 1:
@@ -357,6 +364,302 @@ class TestCudnnSDPA(TestCase):
         else:
             self.assertIn("size=1 hits=2 misses=1", messages)
             self.assertNotIn("size=2", messages)
+
+    def run_mixed_layout_policy(
+        self, device, policy, grad_layout, compiled=False, training=True
+    ):
+        major, _ = torch.cuda.get_device_capability(device)
+        version = torch.backends.cudnn.version()
+        if version < MIN_CUDNN_BUCKETING_VERSION:
+            self.skipTest("mixed-layout bucketing requires cuDNN 9.26+")
+        if training and major in (8, 12):
+            self.skipTest("cuDNN packed LSE backward requires SM9x, SM10x or SM11x")
+        sdpa = (
+            torch.compile(F.scaled_dot_product_attention, dynamic=True)
+            if compiled
+            else F.scaled_dot_product_attention
+        )
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            for length in (129, 130, 131, 132, 133, 134):
+                q = torch.randn(
+                    2, length, 4, 128, device=device, dtype=torch.bfloat16
+                ).transpose(1, 2)
+                k = torch.randn(2, 4, length, 128, device=device, dtype=torch.bfloat16)
+                tensors = [
+                    t.detach().requires_grad_(training)
+                    for t in (q, k, torch.randn_like(k))
+                ]
+                refs = [
+                    t.detach().float().cpu().requires_grad_(training) for t in tensors
+                ]
+                with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                    actual = sdpa(*tensors, is_causal=True)
+                with sdpa_kernel(SDPBackend.MATH):
+                    expected = F.scaled_dot_product_attention(*refs, is_causal=True)
+                self.assertEqual(actual.float().cpu(), expected, atol=0.02, rtol=0.02)
+                if training:
+                    grad = torch.randn_like(actual)
+                    if grad_layout == "bhsd":
+                        grad = grad.contiguous()
+                    self.assertEqual(
+                        grad.stride(),
+                        (4 * length * 128, length * 128, 128, 1)
+                        if grad_layout == "bhsd"
+                        else tensors[0].stride(),
+                    )
+                    actual.backward(grad)
+                    expected.backward(grad.float().cpu())
+                    for tensor, ref in zip(tensors, refs):
+                        self.assertEqual(
+                            tensor.grad.float().cpu(), ref.grad, atol=0.03, rtol=0.03
+                        )
+            torch.cuda.synchronize(device)
+        messages = [
+            str(w.message) for w in recorded if "cuDNN SDPA cache:" in str(w.message)
+        ]
+        counts, mode = {
+            "forced": ("size=1 hits=5 misses=1", "ragged"),
+            "automatic": ("size=4 hits=2 misses=7", "ragged"),
+            "disabled": ("size=5 hits=0 misses=6", "dense"),
+        }[policy]
+        for direction in ("forward", "backward") if training else ("forward",):
+            self.assertTrue(
+                any(
+                    counts in m and f"direction={direction} mode={mode}" in m
+                    for m in messages
+                ),
+                messages,
+            )
+        if policy == "disabled":
+            self.assertNotIn("mode=ragged", "\n".join(messages))
+
+    @parametrize("grad_layout", ["bshd", "bhsd"])
+    @cudnn_sdpa_subprocess(fold_mixed="1", cache_debug=True)
+    def test_mixed_layout_forced(self, device, grad_layout):
+        self.run_mixed_layout_policy(device, "forced", grad_layout)
+
+    @parametrize("grad_layout", ["bshd", "bhsd"])
+    @cudnn_sdpa_subprocess(avoid_recompile=None, fold_mixed="1", cache_debug=True)
+    def test_mixed_layout_automatic(self, device, grad_layout):
+        self.run_mixed_layout_policy(device, "automatic", grad_layout)
+
+    @parametrize("grad_layout", ["bshd", "bhsd"])
+    @cudnn_sdpa_subprocess(avoid_recompile="0", fold_mixed="1", cache_debug=True)
+    def test_mixed_layout_disabled(self, device, grad_layout):
+        self.run_mixed_layout_policy(device, "disabled", grad_layout)
+
+    @unittest.skipUnless(HAS_CUDA_AND_TRITON, "CUDA and Triton required")
+    @cudnn_sdpa_subprocess(fold_mixed="1", cache_debug=True)
+    def test_mixed_layout_compiled(self, device):
+        self.run_mixed_layout_policy(device, "forced", "bhsd", compiled=True)
+
+    @cudnn_sdpa_subprocess(fold_mixed="1", cache_debug=True)
+    def test_mixed_layout_inference(self, device):
+        self.run_mixed_layout_policy(device, "forced", "bshd", training=False)
+
+    @parametrize(
+        "kind",
+        [
+            "bshd",
+            "bhsd",
+            "bias",
+            "gqa",
+            "dropout",
+        ],
+    )
+    @cudnn_sdpa_subprocess(fold_mixed="1")
+    def test_mixed_flag_ineligible(self, device, kind):
+        length = 129
+        dim = 128
+        dtype = torch.bfloat16
+        heads = 2 if kind == "gqa" else 4
+        q = torch.randn(2, length, 4, dim, device=device, dtype=dtype).transpose(1, 2)
+        k = torch.randn(2, heads, length, dim, device=device, dtype=dtype)
+        if kind == "bshd":
+            k = k.transpose(1, 2).contiguous().transpose(1, 2)
+        if kind == "bhsd":
+            q = q.contiguous()
+        tensors = [t.detach().requires_grad_() for t in (q, k, torch.randn_like(k))]
+        refs = [t.detach().float().cpu().requires_grad_() for t in tensors]
+        bias = (
+            torch.randn(1, 1, length, length, device=device, dtype=dtype) * 0.1
+            if kind == "bias"
+            else None
+        )
+        options = dict(is_causal=kind != "bias", enable_gqa=kind == "gqa")
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            actual = F.scaled_dot_product_attention(
+                *tensors,
+                attn_mask=bias,
+                dropout_p=0.125 if kind == "dropout" else 0.0,
+                **options,
+            )
+        grad = torch.randn_like(actual)
+        actual.backward(grad)
+        if kind == "dropout":
+            self.assertTrue(actual.isfinite().all())
+            for tensor in tensors:
+                self.assertTrue(tensor.grad.isfinite().all())
+            return
+        with sdpa_kernel(SDPBackend.MATH):
+            expected = F.scaled_dot_product_attention(
+                *refs, attn_mask=None if bias is None else bias.float().cpu(), **options
+            )
+        self.assertEqual(actual.float().cpu(), expected, atol=0.02, rtol=0.02)
+        expected.backward(grad.float().cpu())
+        for tensor, ref in zip(tensors, refs):
+            self.assertEqual(tensor.grad.float().cpu(), ref.grad, atol=0.03, rtol=0.03)
+
+    @parametrize(
+        "shape",
+        [
+            (129, 257, 64, 128),
+            (257, 129, 128, 64),
+            (129, 129, 64, 64),
+            (1025, 1025, 128, 128),
+            (129, 129, 192, 128),
+            (129, 129, 256, 256),
+        ],
+    )
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("grad_layout", ["bshd", "bhsd"])
+    @parametrize("causal", [False, True])
+    @cudnn_sdpa_subprocess(fold_mixed="1", cache_debug=True)
+    def test_mixed_layout_shapes(self, device, shape, dtype, grad_layout, causal):
+        major, minor = torch.cuda.get_device_capability(device)
+        if torch.backends.cudnn.version() < MIN_CUDNN_BUCKETING_VERSION:
+            self.skipTest("mixed-layout bucketing requires cuDNN 9.26+")
+        sq, sk, dq, dv = shape
+        if max(dq, dv) > 128 and (major, minor) != (9, 0) and major != 10:
+            self.skipTest("extended cuDNN head dimensions require SM90 or SM10x")
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            for delta in (0, 1):
+                q = torch.randn(
+                    1, sq + delta, 2, dq, device=device, dtype=dtype
+                ).transpose(1, 2)
+                k = torch.randn(1, 2, sk + delta, dq, device=device, dtype=dtype)
+                v = torch.randn(1, 2, sk + delta, dv, device=device, dtype=dtype)
+                tensors = [t.detach().requires_grad_() for t in (q, k, v)]
+                refs = [t.detach().float().cpu().requires_grad_() for t in tensors]
+                with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                    actual = F.scaled_dot_product_attention(*tensors, is_causal=causal)
+                with sdpa_kernel(SDPBackend.MATH):
+                    expected = F.scaled_dot_product_attention(*refs, is_causal=causal)
+                self.assertEqual(actual.float().cpu(), expected, atol=0.02, rtol=0.02)
+                grad = torch.randn_like(actual)
+                if grad_layout == "bhsd":
+                    grad = grad.contiguous()
+                actual.backward(grad)
+                expected.backward(grad.float().cpu())
+                for tensor, ref in zip(tensors, refs):
+                    self.assertEqual(
+                        tensor.grad.float().cpu(), ref.grad, atol=0.03, rtol=0.03
+                    )
+        messages = [
+            str(w.message) for w in recorded if "cuDNN SDPA cache:" in str(w.message)
+        ]
+        for direction in ("forward", "backward"):
+            dense = direction == "backward" and major in (8, 12)
+            mode = "dense" if dense else "ragged"
+            counts = "size=1 hits=0 misses=2" if dense else "size=1 hits=1 misses=1"
+            self.assertTrue(
+                any(
+                    f"direction={direction} mode={mode}" in message
+                    and counts in message
+                    for message in messages
+                ),
+                messages,
+            )
+
+    @parametrize("length", [2, 128, 129])
+    @cudnn_sdpa_subprocess(fold_mixed="1", cache_debug=True)
+    def test_mixed_layout_short_sequences(self, device, length):
+        major = torch.cuda.get_device_capability(device)[0]
+        if torch.backends.cudnn.version() < MIN_CUDNN_BUCKETING_VERSION:
+            self.skipTest("mixed-layout bucketing requires cuDNN 9.26+")
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            q = torch.randn(
+                1, length, 2, 128, device=device, dtype=torch.bfloat16
+            ).transpose(1, 2)
+            k = torch.randn(1, 2, length, 128, device=device, dtype=torch.bfloat16)
+            tensors = [t.detach().requires_grad_() for t in (q, k, torch.randn_like(k))]
+            refs = [t.detach().float().cpu().requires_grad_() for t in tensors]
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                actual = F.scaled_dot_product_attention(*tensors, is_causal=True)
+            with sdpa_kernel(SDPBackend.MATH):
+                expected = F.scaled_dot_product_attention(*refs, is_causal=True)
+            self.assertEqual(actual.float().cpu(), expected, atol=0.02, rtol=0.02)
+            grad = torch.randn_like(actual).contiguous()
+            actual.backward(grad)
+            expected.backward(grad.float().cpu())
+            for tensor, ref in zip(tensors, refs):
+                self.assertEqual(
+                    tensor.grad.float().cpu(), ref.grad, atol=0.03, rtol=0.03
+                )
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                repeated = F.scaled_dot_product_attention(*tensors, is_causal=True)
+            torch.autograd.grad(repeated, tensors, grad)
+
+        messages = [
+            str(w.message) for w in recorded if "cuDNN SDPA cache:" in str(w.message)
+        ]
+        for direction in ("forward", "backward"):
+            dense = direction == "backward" and major in (8, 12)
+            mode = "dense" if dense else "ragged"
+            self.assertTrue(
+                any(
+                    f"direction={direction} mode={mode}" in message
+                    and "size=1 hits=1 misses=1" in message
+                    for message in messages
+                ),
+                messages,
+            )
+
+    @parametrize("heads", [4096, 4097])
+    @cudnn_sdpa_subprocess(fold_mixed="1", cache_debug=True)
+    def test_mixed_layout_folded_batch_limit(self, device, heads):
+        if torch.cuda.get_device_capability(device)[0] not in (10, 11):
+            self.skipTest("SM10x/SM11x backward remapping boundary")
+        if torch.backends.cudnn.version() < MIN_CUDNN_BUCKETING_VERSION:
+            self.skipTest("mixed-layout bucketing requires cuDNN 9.26+")
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            for _ in range(2):
+                q = torch.randn(
+                    1, 3, heads, 8, device=device, dtype=torch.bfloat16
+                ).transpose(1, 2)
+                k = torch.randn(1, heads, 3, 8, device=device, dtype=torch.bfloat16)
+                tensors = [
+                    t.detach().requires_grad_() for t in (q, k, torch.randn_like(k))
+                ]
+                refs = [t.detach().float().cpu().requires_grad_() for t in tensors]
+                with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                    actual = F.scaled_dot_product_attention(*tensors, is_causal=True)
+                with sdpa_kernel(SDPBackend.MATH):
+                    expected = F.scaled_dot_product_attention(*refs, is_causal=True)
+                self.assertEqual(actual.float().cpu(), expected, atol=0.02, rtol=0.02)
+                grad = torch.randn_like(actual).contiguous()
+                actual.backward(grad)
+                expected.backward(grad.float().cpu())
+                for tensor, ref in zip(tensors, refs):
+                    self.assertEqual(
+                        tensor.grad.float().cpu(), ref.grad, atol=0.03, rtol=0.03
+                    )
+        messages = [
+            str(w.message) for w in recorded if "cuDNN SDPA cache:" in str(w.message)
+        ]
+        backward_mode = "dense" if heads > 4096 else "ragged"
+        self.assertTrue(
+            any(
+                f"direction=backward mode={backward_mode}" in message
+                and "size=1 hits=1 misses=1" in message
+                for message in messages
+            ),
+            messages,
+        )
 
     @parametrize("layout", ["packed", "bhsd", "capacity"])
     @parametrize("kind", ["bias", "fp32", "boolean", "key_padding", "fully_masked"])
